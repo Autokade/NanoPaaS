@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import log
 from .config import Paths
-from .release import ReleaseError, count_files, extract
+from .deploy import DeployError, run
 
 DELETED = "0" * 40
 
@@ -36,19 +36,18 @@ def parse_refs(stream) -> list[tuple[str, str, str]]:
 
 
 def deploy(paths: Paths, app: str, repo: Path, sha: str) -> int:
-    short = sha[:12]
-    log.info(f"{app}: received {short}")
+    """Run a deploy and translate any failure into an exit code.
 
-    destination = paths.release(app, sha)
+    Remember post-receive cannot reject the push: a non-zero exit reports the
+    failure to the client but the commit stays in the repo, which is what you
+    want so it can be retried with `nanopaas build`.
+    """
     try:
-        extract(repo, sha, destination)
-    except ReleaseError as exc:
-        log.error(f"release failed: {exc}")
+        run(paths, app, repo, sha)
+    except DeployError as exc:
+        log.error(str(exc))
+        log.step(f"retry with: nanopaas build {app} --sha {sha[:12]}")
         return 1
-
-    log.info(f"release prepared ({count_files(destination)} files)")
-    log.step(str(destination))
-    log.step("step 2 will build this tree into an image")
     return 0
 
 

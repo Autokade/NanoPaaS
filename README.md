@@ -12,8 +12,8 @@ replace them.
 | Step | What it does | State |
 |------|--------------|-------|
 | 1 | Bare repo + `post-receive` hook, extract the pushed commit to a release dir | **done** |
-| 2 | Build the release into a Docker image tagged with the commit SHA | next |
-| 3 | Jenkins: lint, test, scan, push to a local registry, trigger the deploy | planned |
+| 2 | Build the release into a Docker image tagged with the commit SHA | **done** |
+| 3 | Jenkins: lint, test, scan, push to a local registry, trigger the deploy | next |
 | 4 | Health-check the new container, swap via Caddy's admin API, `rollback` | planned |
 
 ## How it works so far
@@ -34,6 +34,18 @@ git push paas main
               |
               v
    ~/.nanopaas/releases/<app>/<sha>/
+              |
+              +-- no Dockerfile?  stop, report, keep the release
+              |
+              v
+      docker build --tag nanopaas/<app>:<sha12>
+                   --label nanopaas.app=<app>
+                   --label org.opencontainers.image.revision=<sha>
+              |
+         build log streams back over the same remote: channel
+              |
+              v
+      image nanopaas/<app>:<sha12>
 ```
 
 Everything lives under one root so it can be inspected or deleted in one place:
@@ -73,8 +85,17 @@ remote:        /home/you/.nanopaas/releases/hello/b9631da4...
 Other commands:
 
 ```bash
-python3 -m nanopaas releases hello    # list extracted releases
-python3 -m nanopaas init hello --force  # reinstall the hook after an upgrade
+python3 -m nanopaas releases hello       # list extracted releases
+python3 -m nanopaas build hello          # rebuild the newest release
+python3 -m nanopaas build hello --sha b9631da  # rebuild a specific one
+python3 -m nanopaas init hello --force   # reinstall the hook after an upgrade
+```
+
+Inspect what was built:
+
+```bash
+docker images nanopaas/hello
+docker inspect nanopaas/hello:<sha12> --format '{{json .Config.Labels}}'
 ```
 
 ## Tests
@@ -109,13 +130,32 @@ the push. That is the behaviour we want: a failed deploy should leave the commit
 in the repo so it can be retried. Rejecting a push outright would need
 pre-receive.
 
+**Images are tagged by commit, never `latest`.** Every deploy stays
+addressable, so a rollback is "run the previous tag" rather than a rebuild
+from source that might not reproduce.
+
+**Images carry labels, not just tags.** `nanopaas.app` and
+`org.opencontainers.image.revision` let step 4 find a running container by
+app, and let anyone with `docker inspect` see which commit an image came
+from without consulting nanopaas at all.
+
+**The build timeout is enforced by the waiting thread, not the reading
+loop.** A build that hangs silently emits no output, so a deadline checked
+between output lines would never fire.
+
+**Shelling out to the `docker` CLI, not `docker-py`.** The commands in the
+source are the ones you would type, so a failing build can be copied out of
+the log and reproduced by hand.
+
 **Releases are keyed by full commit SHA.** Re-pushing the same commit replaces
 that directory rather than merging into it, so a retry after a failure starts
 clean.
 
 ## Known limitations
 
-- Releases are never garbage-collected; step 4 will keep the last N.
+- Releases and images are never garbage-collected; step 4 will keep the last N.
+- The build runs inside the hook, so a slow build holds the push open until
+  it finishes. Step 3 moves the build to Jenkins, which fixes this.
 - One branch per app, set at `init` time.
 - No concurrency guard yet: two pushes at once would race on the same release
   directory.

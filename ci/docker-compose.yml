@@ -1,0 +1,59 @@
+# Brings up the CI side of nanopaas: a Jenkins controller and a local
+# image registry. Run from this directory with `docker compose up -d`.
+
+services:
+  jenkins:
+    build:
+      context: ./jenkins          # our Dockerfile, not the stock image
+    container_name: nanopaas-jenkins
+    restart: unless-stopped
+
+    ports:
+      - "8080:8080"               # web UI
+      - "50000:50000"             # agent protocol; unused today, needed if
+                                  # you ever attach a build agent
+
+    environment:
+      # Read from ci/.env, which is gitignored. The admin password never
+      # enters the repo.
+      JENKINS_ADMIN_ID: "${JENKINS_ADMIN_ID:?set JENKINS_ADMIN_ID in ci/.env}"
+      JENKINS_ADMIN_PASSWORD: "${JENKINS_ADMIN_PASSWORD:?set JENKINS_ADMIN_PASSWORD in ci/.env}"
+      # :? makes compose refuse to start with a clear message rather than
+      # silently creating an account with a blank password.
+
+    volumes:
+      # Jenkins' own state: job history, plugin data, credentials store.
+      # A named volume, so `docker compose down` does not wipe it.
+      - jenkins_home:/var/jenkins_home
+
+      # The config-as-code file. Read-only: Jenkins must never rewrite it.
+      - ./jenkins/jcasc.yaml:/var/jenkins_conf/jcasc.yaml:ro
+
+      # The project itself, so the job can clone from a local path instead
+      # of reaching GitHub. Read-only: CI reads your source, never edits it.
+      - ../:/srv/nanopaas:ro
+
+      # The host's Docker socket, so the pipeline can build images.
+      #
+      # Be clear-eyed about this: a container with this socket can start a
+      # privileged container and own the host. It is the standard
+      # "Docker-outside-of-Docker" trade-off, acceptable here because this
+      # controller is local, single-user, and runs only code from this repo.
+      # A shared controller should use ephemeral agents or a rootless
+      # builder such as Kaniko or BuildKit instead.
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  registry:
+    # Where step 3b pushes built images. Having a real registry in the loop
+    # means push/pull is exercised rather than skipped.
+    image: registry:2
+    container_name: nanopaas-registry
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    volumes:
+      - registry_data:/var/lib/registry
+
+volumes:
+  jenkins_home:
+  registry_data:

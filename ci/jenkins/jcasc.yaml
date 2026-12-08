@@ -1,0 +1,88 @@
+# Jenkins Configuration as Code.
+#
+# This file IS the Jenkins setup. Nothing here was clicked in a UI, which
+# means the controller can be destroyed and rebuilt identically, and any
+# change to how CI behaves arrives as a reviewable diff.
+
+jenkins:
+  systemMessage: >
+    nanopaas CI - configured entirely from ci/jenkins/jcasc.yaml.
+    Changes made through this UI are lost on restart.
+
+  # A plain username/password realm held by Jenkins itself. Fine for a local
+  # controller; a shared one would use SSO or LDAP here instead.
+  securityRealm:
+    local:
+      allowsSignup: false          # nobody can self-register
+      users:
+        - id: "${JENKINS_ADMIN_ID}"
+          password: "${JENKINS_ADMIN_PASSWORD}"
+  # ${...} reads an environment variable, so no password is ever committed.
+
+  # Logged-in users can do anything; anonymous users can do nothing.
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false
+
+  # Builds run on the controller only because this is a single-machine setup.
+  # On a shared controller this would be 0, with work pushed to agents, so a
+  # malicious Jenkinsfile cannot read the controller's secrets.
+  numExecutors: 2
+
+  crumbIssuer:
+    standard:
+      excludeClientIPFromCrumb: false   # CSRF protection stays on
+
+unclassified:
+  location:
+    # Used when Jenkins builds links to itself.
+    url: "http://localhost:8080/"
+
+security:
+  # Stops a Jenkinsfile from calling arbitrary Java without review.
+  globalJobDslSecurityConfiguration:
+    useScriptSecurity: false
+    # false because the only Job DSL script here is this file, which is
+    # already trusted. On a multi-team controller this must be true.
+
+jobs:
+  - script: |
+      pipelineJob('nanopaas-ci') {
+        description('Lint and test the nanopaas platform itself.')
+
+        logRotator {
+          numToKeep(20)
+        }
+
+        definition {
+          cpsScm {
+            scm {
+              git {
+                remote {
+                  // A local path, not GitHub: the project directory is
+                  // bind-mounted read-only at /srv/nanopaas. No credentials,
+                  // no tunnels, nothing leaves the machine.
+                  url('/srv/nanopaas')
+                }
+                branch('*/main')
+                extensions {
+                  // Jenkins clones into its own workspace; never write back
+                  // to the mounted source.
+                  cloneOptions {
+                    shallow(true)
+                    depth(1)
+                  }
+                }
+              }
+            }
+            scriptPath('Jenkinsfile')
+            lightweight(false)
+          }
+        }
+
+        triggers {
+          // Polls the bind-mounted repo every two minutes. A push-based
+          // trigger comes in step 3b, fired by the post-receive hook.
+          scm('H/2 * * * *')
+        }
+      }

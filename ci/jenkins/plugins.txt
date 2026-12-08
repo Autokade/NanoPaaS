@@ -1,0 +1,27 @@
+# Pinned by name only; the base image resolves compatible versions.
+# This list is deliberately short - every plugin is attack surface and
+# another thing that can break on upgrade.
+
+# reads jcasc.yaml at boot; the reason this setup is a repo and not clicks
+configuration-as-code
+
+# lets jcasc.yaml define jobs declaratively
+job-dsl
+
+# the Pipeline suite: declarative syntax, stages, parallel
+workflow-aggregator
+
+# clone from a git remote
+git
+
+# the stage-by-stage grid on the job page
+pipeline-stage-view
+
+# parse pytest's junit.xml into pass/fail trends
+junit
+
+# prefix every console line with a timestamp - vital when debugging a hang
+timestamper
+
+# wipe the workspace between builds so results are honest
+ws-cleanup
