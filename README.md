@@ -13,8 +13,8 @@ replace them.
 |------|--------------|-------|
 | 1 | Bare repo + `post-receive` hook, extract the pushed commit to a release dir | **done** |
 | 2 | Build the release into a Docker image tagged with the commit SHA | **done** |
-| 3 | Jenkins: lint, test, scan, push to a local registry, trigger the deploy | next |
-| 4 | Health-check the new container, swap via Caddy's admin API, `rollback` | planned |
+| 3 | Jenkins: lint, test, scan, push to a local registry, trigger the deploy | **done** |
+| 4 | Health-check the new container, swap via Caddy's admin API, `rollback` | **done** |
 
 ## How it works so far
 
@@ -46,6 +46,31 @@ git push paas main
               |
               v
       image nanopaas/<app>:<sha12>
+              |
+              v
+   start container on a free loopback port
+              |
+      poll /healthz  ------ fails ------> kill it, print its logs,
+              |                            old version still serving
+            passes
+              |
+   Caddy admin API: <app>.localhost -> new port   (atomic, no reload)
+              |
+   stop the old container, keep it recorded for `nanopaas rollback`
+```
+
+## Deploying
+
+```bash
+# start the proxy once
+cd runtime && docker compose up -d && cd ..
+
+# after a push has produced a release
+python3 -m nanopaas deploy hello        # newest release
+python3 -m nanopaas status hello        # what is live, what rollback targets
+python3 -m nanopaas rollback hello      # previous release, health-checked too
+
+curl -H "Host: hello.localhost" http://localhost/
 ```
 
 Everything lives under one root so it can be inspected or deleted in one place:
@@ -146,6 +171,22 @@ between output lines would never fire.
 **Shelling out to the `docker` CLI, not `docker-py`.** The commands in the
 source are the ones you would type, so a failing build can be copied out of
 the log and reproduced by hand.
+
+**Traffic moves only after /healthz answers.** The new container starts on
+its own port while the old one keeps serving. A version that cannot boot
+causes a failed deploy, not an outage.
+
+**The proxy config is rebuilt whole, not patched.** nanopaas renders Caddy's
+entire route set from its own state and POSTs it. Rebuilding is idempotent;
+patching drifts.
+
+**Exactly one generation of history is kept.** Rolling back twice returns you
+to where you started rather than walking further back through images that
+may no longer exist.
+
+**Rollback health-checks too.** The previous release is not assumed good just
+because it once was - its image may depend on something that has since
+changed.
 
 **Releases are keyed by full commit SHA.** Re-pushing the same commit replaces
 that directory rather than merging into it, so a retry after a failure starts

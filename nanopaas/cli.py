@@ -13,7 +13,8 @@ from .appconfig import AppConfig, CISettings
 from .appconfig import load as load_config
 from .appconfig import save as save_config
 from .config import Paths
-from .deploy import DeployError, build_release
+from .deploy import DeployError, build_release, go_live, release_image
+from .deploy import rollback as do_rollback
 
 # The hook is a tiny shell stub. All the logic stays in Python, where it can
 # be tested; the stub only pins down which interpreter and which package to
@@ -137,6 +138,58 @@ def cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_deploy(args: argparse.Namespace) -> int:
+    """Run a release and move traffic to it."""
+    paths = Paths(args.root)
+    try:
+        sha, _context = resolve_release(paths, args.app, args.sha)
+        go_live(paths, args.app, sha, release_image(args.app, sha))
+    except DeployError as exc:
+        log.error(str(exc))
+        return 1
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    """Put the previous release back."""
+    paths = Paths(args.root)
+    try:
+        do_rollback(paths, args.app)
+    except DeployError as exc:
+        log.error(str(exc))
+        return 1
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """What is live, what it would roll back to, and what is actually up."""
+    from . import runtime
+    from . import state as state_mod
+
+    paths = Paths(args.root)
+    state = state_mod.load(paths, args.app)
+
+    if not state.current.exists:
+        log.error(f"{args.app} has never been deployed")
+        return 1
+
+    print(f"app        {args.app}")
+    print(f"live       {state.current.sha[:12]}  {state.current.tag}")
+    print(f"           port {state.current.port}, since {state.current.deployed_at}")
+    if state.previous.exists:
+        print(f"rollback   {state.previous.sha[:12]}  {state.previous.tag}")
+    else:
+        print("rollback   (none recorded)")
+
+    # Compare what nanopaas believes against what Docker reports. They drift
+    # if someone stops a container by hand, and silent drift is how a
+    # rollback fails at the worst moment.
+    actual = runtime.running_for(args.app)
+    names = ", ".join(entry.get("Names", "?") for entry in actual) or "nothing"
+    print(f"containers {names}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nanopaas",
@@ -167,6 +220,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="full or partial commit sha (default: the newest release)",
     )
     build.set_defaults(func=cmd_build)
+
+    deploy = sub.add_parser("deploy", help="run a release and send traffic to it")
+    deploy.add_argument("app")
+    deploy.add_argument("--sha", help="full or partial sha (default: newest release)")
+    deploy.set_defaults(func=cmd_deploy)
+
+    rollback = sub.add_parser("rollback", help="return to the previous release")
+    rollback.add_argument("app")
+    rollback.set_defaults(func=cmd_rollback)
+
+    status = sub.add_parser("status", help="what is live right now")
+    status.add_argument("app")
+    status.set_defaults(func=cmd_status)
 
     releases = sub.add_parser("releases", help="list extracted releases")
     releases.add_argument("app")

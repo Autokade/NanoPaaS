@@ -76,3 +76,100 @@ def run(paths: Paths, app: str, repo: Path, sha: str) -> str:
             log.step(f"CI at {settings.url} is unreachable; building locally")
 
     return build_release(app, sha, context)
+
+
+def release_image(app: str, sha: str) -> str:
+    """The tag a built release lives under."""
+    from .docker_cli import image_tag
+
+    return image_tag(app, sha)
+
+
+def go_live(paths: Paths, app: str, sha: str, tag: str) -> str:
+    """Start the new version, prove it healthy, then move traffic to it.
+
+    The order is the whole point. The old container keeps serving until the
+    new one has answered /healthz, so a container that cannot start causes
+    no outage at all - just a failed deploy.
+    """
+    from . import proxy, runtime, state as state_mod
+
+    current = state_mod.load(paths, app)
+    port = runtime.free_port()
+
+    log.info(f"starting {tag}")
+    container = runtime.start(app, tag, sha, port)
+
+    try:
+        runtime.wait_healthy(port)
+    except runtime.RuntimeError_ as exc:
+        # Clean up the failed container, show why, and leave the old one
+        # serving. Nothing about the live site has changed at this point.
+        log.error(str(exc))
+        tail = runtime.logs(container)
+        if tail:
+            log.step("last lines from the container:")
+            for line in tail.splitlines()[-15:]:
+                log.step(f"  {line}")
+        runtime.stop(container)
+        raise DeployError("new version failed its health check; nothing changed")
+
+    try:
+        proxy.point(app, port)
+    except proxy.ProxyError as exc:
+        runtime.stop(container)
+        raise DeployError(str(exc)) from exc
+
+    promoted = state_mod.promote(
+        current,
+        state_mod.Release(
+            sha=sha,
+            tag=tag,
+            container=container,
+            port=port,
+            deployed_at=state_mod.now(),
+        ),
+    )
+    state_mod.save(paths, promoted)
+
+    # The old container is stopped only after traffic has moved, so any
+    # request already in flight on it finishes.
+    if promoted.previous.exists:
+        log.step(f"previous release {promoted.previous.sha[:12]} kept for rollback")
+        runtime.stop(promoted.previous.container)
+
+    log.info(f"{app} is live at http://{app}.localhost ({sha[:12]})")
+    return container
+
+
+def rollback(paths: Paths, app: str) -> str:
+    """Put the previous release back, health-checking it like any deploy."""
+    from . import proxy, runtime, state as state_mod
+
+    current = state_mod.load(paths, app)
+    if not current.previous.sha:
+        raise DeployError(f"no previous release recorded for {app}")
+
+    target = current.previous
+    log.info(f"rolling {app} back to {target.sha[:12]}")
+
+    port = runtime.free_port()
+    container = runtime.start(app, target.tag, target.sha, port)
+
+    try:
+        runtime.wait_healthy(port)
+    except runtime.RuntimeError_ as exc:
+        runtime.stop(container)
+        raise DeployError(f"the previous release is unhealthy too: {exc}")
+
+    proxy.point(app, port)
+
+    swapped = state_mod.swap(current)
+    swapped.current.container = container
+    swapped.current.port = port
+    swapped.current.deployed_at = state_mod.now()
+    state_mod.save(paths, swapped)
+
+    runtime.stop(swapped.previous.container)
+    log.info(f"{app} rolled back to {target.sha[:12]}")
+    return container

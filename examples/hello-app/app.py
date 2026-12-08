@@ -10,7 +10,7 @@ RELEASE = os.environ.get("NANOPAAS_RELEASE", "unknown")
 
 @app.get("/")
 def index():
-    return jsonify(message="hello from nanopaas", release=RELEASE)
+    return jsonify(message="hello from anopaas", release=RELEASE)
 
 
 @app.get("/healthz")

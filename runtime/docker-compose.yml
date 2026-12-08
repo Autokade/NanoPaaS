@@ -1,0 +1,34 @@
+# The runtime side of nanopaas: just the proxy.
+#
+# Separate from ci/ on purpose. CI is a tool you can switch off without
+# anyone noticing; this is the thing serving traffic. Conflating them means
+# `docker compose down` in the wrong directory takes the site offline.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: nanopaas-caddy
+    restart: unless-stopped
+
+    # Host networking so Caddy can dial 127.0.0.1:<port>, where app
+    # containers publish themselves. With bridge networking it would need
+    # host.docker.internal and a different address on every platform.
+    #
+    # The cost: --publish is ignored and Caddy binds the host's :80 and
+    # :2019 directly. Fine on Linux and WSL2; on Docker Desktop for Mac
+    # this mode behaves differently and would need the bridge approach.
+    network_mode: host
+
+    # An empty config at boot. nanopaas replaces it through the admin API
+    # on the first deploy; there is deliberately no Caddyfile to drift out
+    # of sync with what nanopaas believes is running.
+    command: caddy run --config /etc/caddy/bootstrap.json
+
+    volumes:
+      - ./bootstrap.json:/etc/caddy/bootstrap.json:ro
+      - caddy_data:/data        # certificates, if you ever add TLS
+      - caddy_config:/config    # Caddy's own persisted autosave
+
+volumes:
+  caddy_data:
+  caddy_config:
