@@ -10,8 +10,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import log
+from .appconfig import load as load_config
 from .config import Paths
 from .docker_cli import DockerError, build, image_id
+from .jenkins import TriggerError, reachable, trigger
 from .release import ReleaseError, count_files, extract
 
 
@@ -48,9 +50,29 @@ def build_release(app: str, sha: str, context: Path) -> str:
 
 
 def run(paths: Paths, app: str, repo: Path, sha: str) -> str:
-    """Extract, then build. Returns the image tag."""
+    """Extract, then either hand the build to CI or do it here.
+
+    The release is always written first. CI clones the bare repo itself, but
+    having the tree on disk means `nanopaas build` can retry locally when
+    Jenkins is down, and step 4 has something to deploy from.
+    """
     log.info(f"{app}: received {sha[:12]}")
     context = prepare_release(paths, app, repo, sha)
-    tag = build_release(app, sha, context)
-    log.step("step 3 will put Jenkins in front of this build")
-    return tag
+
+    settings = load_config(paths, app).ci
+
+    if settings.enabled:
+        if reachable(settings):
+            try:
+                trigger(settings, sha=sha, app=app)
+                log.step("build running in CI; this push is done")
+                return ""
+            except TriggerError as exc:
+                # Falling through to a local build is deliberate. A CI outage
+                # should slow a deploy down, not block it outright.
+                log.error(f"could not trigger CI: {exc}")
+                log.step("falling back to a local build")
+        else:
+            log.step(f"CI at {settings.url} is unreachable; building locally")
+
+    return build_release(app, sha, context)

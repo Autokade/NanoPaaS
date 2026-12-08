@@ -1,0 +1,114 @@
+// Application pipeline: build, scan, publish.
+//
+// Jenkins clones the app's bare repo (the one nanopaas created) at the exact
+// commit that was pushed, so CI builds what the developer pushed rather than
+// whatever the branch tip happens to be when the build starts.
+
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'COMMIT_SHA', defaultValue: '', description: 'Commit to build')
+        string(name: 'APP',        defaultValue: 'hello', description: 'nanopaas app name')
+    }
+
+    options {
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 20, unit: 'MINUTES')
+    }
+
+    environment {
+        // The registry runs beside Jenkins in compose, but `docker push` is
+        // executed by the HOST daemon via the mounted socket - so the address
+        // must be the one the host sees, not the compose service name.
+        REGISTRY = 'localhost:5000'
+    }
+
+    stages {
+        stage('Resolve commit') {
+            steps {
+                script {
+                    if (!params.COMMIT_SHA?.trim()) {
+                        error 'COMMIT_SHA is required; this job is triggered by the nanopaas hook'
+                    }
+                    // Short form used for tags and log lines.
+                    env.SHORT_SHA = params.COMMIT_SHA.take(12)
+                    env.LOCAL_TAG = "nanopaas/${params.APP}:${env.SHORT_SHA}"
+                    env.REMOTE_TAG = "${env.REGISTRY}/${params.APP}:${env.SHORT_SHA}"
+                }
+                echo "building ${params.APP} at ${env.SHORT_SHA}"
+            }
+        }
+
+        stage('Checkout') {
+            steps {
+                // /srv/paas is the read-only bind mount of ~/.nanopaas, so the
+                // bare repo nanopaas pushed into is reachable from in here.
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: params.COMMIT_SHA]],
+                    userRemoteConfigs: [[url: "/srv/paas/repos/${params.APP}.git"]],
+                    extensions: [[$class: 'CleanBeforeCheckout']],
+                ])
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh '''
+                    docker build \
+                      --tag "$LOCAL_TAG" \
+                      --label "nanopaas.app=$APP" \
+                      --label "nanopaas.sha=$COMMIT_SHA" \
+                      --label "org.opencontainers.image.revision=$COMMIT_SHA" \
+                      .
+                '''
+            }
+        }
+
+        stage('Scan') {
+            steps {
+                // --exit-code 1 is what gives this stage teeth: without it
+                // Trivy prints a report and the build passes regardless.
+                //
+                // --ignore-unfixed skips vulnerabilities with no patch
+                // available, which would otherwise block every build on
+                // base-image CVEs you cannot act on.
+                sh '''
+                    trivy image \
+                      --severity HIGH,CRITICAL \
+                      --ignore-unfixed \
+                      --exit-code 1 \
+                      --format table \
+                      "$LOCAL_TAG"
+                '''
+            }
+        }
+
+        stage('Publish') {
+            steps {
+                // Re-tag rather than rebuild: the bytes that were scanned are
+                // the bytes that get pushed. Rebuilding here would publish an
+                // image no scan ever saw.
+                sh '''
+                    docker tag  "$LOCAL_TAG" "$REMOTE_TAG"
+                    docker push "$REMOTE_TAG"
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "published ${env.REMOTE_TAG}"
+            echo 'step 4 will pull this and swap traffic to it'
+        }
+        failure {
+            echo "FAILED at ${env.SHORT_SHA} - the image was not published"
+        }
+        cleanup {
+            cleanWs()
+        }
+    }
+}

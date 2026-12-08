@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 
 from . import __version__, log
+from .appconfig import AppConfig, CISettings
+from .appconfig import load as load_config
+from .appconfig import save as save_config
 from .config import Paths
 from .deploy import DeployError, build_release
 
@@ -56,6 +59,22 @@ def cmd_init(args: argparse.Namespace) -> int:
     )
     hook.chmod(0o755)
     log.info(f"installed {hook.relative_to(repo)}")
+
+    # CI settings are stored separately from the hook, 0600, because the
+    # hook has to be world-executable and this holds an API token.
+    existing = load_config(paths, args.app).ci
+    settings = CISettings(
+        url=args.ci_url if args.ci_url is not None else existing.url,
+        job=args.ci_job if args.ci_job is not None else existing.job,
+        user=args.ci_user if args.ci_user is not None else existing.user,
+        token=args.ci_token if args.ci_token is not None else existing.token,
+    )
+    config_file = save_config(paths, AppConfig(app=args.app, ci=settings))
+
+    if settings.enabled:
+        log.info(f"CI trigger enabled: {settings.job} at {settings.url}")
+    else:
+        log.step(f"no CI trigger; builds run in the hook (edit {config_file})")
 
     log.info("add this as a remote in your app repo:")
     log.step(f"git remote add paas {repo}")
@@ -135,6 +154,10 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("app")
     init.add_argument("--branch", default="main")
     init.add_argument("--force", action="store_true")
+    init.add_argument("--ci-url", help="Jenkins base URL, e.g. http://localhost:8080")
+    init.add_argument("--ci-job", help="Jenkins job to trigger, e.g. hello-app-cd")
+    init.add_argument("--ci-user", help="Jenkins user the API token belongs to")
+    init.add_argument("--ci-token", help="Jenkins API token (not the password)")
     init.set_defaults(func=cmd_init)
 
     build = sub.add_parser("build", help="build an image from a release on disk")

@@ -29,7 +29,9 @@ jenkins:
   # malicious Jenkinsfile cannot read the controller's secrets.
   numExecutors: 2
 
-
+  # No crumbIssuer block: modern Jenkins enables CSRF protection by default,
+  # and DefaultCrumbIssuer exposes no attributes to JCasC. Setting an unknown
+  # key here is a FATAL boot error, not a warning.
 
 unclassified:
   location:
@@ -82,5 +84,38 @@ jobs:
           // Polls the bind-mounted repo every two minutes. A push-based
           // trigger comes in step 3b, fired by the post-receive hook.
           scm('H/2 * * * *')
+        }
+      }
+
+  - script: |
+      pipelineJob('hello-app-cd') {
+        description('Build, scan and publish an application pushed to nanopaas.')
+
+        logRotator {
+          numToKeep(20)
+        }
+
+        parameters {
+          stringParam('COMMIT_SHA', '', 'Commit to build; supplied by the nanopaas hook')
+          stringParam('APP', 'hello', 'nanopaas app name')
+        }
+
+        definition {
+          cpsScm {
+            scm {
+              git {
+                remote {
+                  // The app's bare repo, reachable because ~/.nanopaas is
+                  // bind-mounted read-only at /srv/paas.
+                  url('/srv/paas/repos/hello.git')
+                }
+                branch('${COMMIT_SHA}')
+              }
+            }
+            // The app carries its own pipeline, as it should: how to build
+            // and scan an app is the app's business, not the platform's.
+            scriptPath('Jenkinsfile')
+            lightweight(false)
+          }
         }
       }

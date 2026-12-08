@@ -45,6 +45,11 @@ services:
       # of reaching GitHub. Read-only: CI reads your source, never edits it.
       - ../:/srv/nanopaas:ro
 
+      # nanopaas' own state, so the app pipeline can clone the bare repo
+      # at the exact commit that was pushed. Read-only: CI must never be
+      # able to rewrite the repo it is building from.
+      - ${HOME}/.nanopaas:/srv/paas:ro
+
       # The host's Docker socket, so the pipeline can build images.
       #
       # Be clear-eyed about this: a container with this socket can start a
@@ -54,6 +59,13 @@ services:
       # A shared controller should use ephemeral agents or a rootless
       # builder such as Kaniko or BuildKit instead.
       - /var/run/docker.sock:/var/run/docker.sock
+
+          # The jenkins user inside the container must belong to a group whose GID
+    # matches the owner of /var/run/docker.sock on the host, or every docker
+    # command fails with "permission denied". The GID differs per machine,
+    # so it comes from ci/.env.
+    group_add:
+      - "${DOCKER_GID}"
 
   registry:
     # Where step 3b pushes built images. Having a real registry in the loop
