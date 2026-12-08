@@ -29,9 +29,7 @@ jenkins:
   # malicious Jenkinsfile cannot read the controller's secrets.
   numExecutors: 2
 
-  crumbIssuer:
-    standard:
-      excludeClientIPFromCrumb: false   # CSRF protection stays on
+
 
 unclassified:
   location:
