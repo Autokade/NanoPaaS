@@ -1,202 +1,203 @@
 # nanopaas
 
-A small push-to-deploy platform: `git push paas main` builds your app into a
-container, health-checks it, and swaps traffic over with no dropped requests.
-Jenkins runs the CI stages in front of it.
+A small push-to-deploy platform. `git push` builds your app into a container,
+scans it, health-checks it, and swaps traffic over with no dropped requests —
+with Jenkins doing the CI in front and a `rollback` command behind.
 
 Built to understand what Heroku, Render and Fly actually do, rather than to
-replace them.
-
-## Status
-
-| Step | What it does | State |
-|------|--------------|-------|
-| 1 | Bare repo + `post-receive` hook, extract the pushed commit to a release dir | **done** |
-| 2 | Build the release into a Docker image tagged with the commit SHA | **done** |
-| 3 | Jenkins: lint, test, scan, push to a local registry, trigger the deploy | **done** |
-| 4 | Health-check the new container, swap via Caddy's admin API, `rollback` | **done** |
-
-## How it works so far
+replace them. Roughly 900 lines of dependency-free Python, plus a Jenkins
+controller and a Caddy proxy that are both defined entirely in this repo.
 
 ```
-git push paas main
-      |
-      v
- bare repo (~/.nanopaas/repos/<app>.git)
-      |
-      +-- post-receive hook: <old> <new> <ref> on stdin
-              |
-              +-- not refs/heads/main?  ignore
-              +-- branch deleted?       ignore
-              |
-              v
-      git archive <sha> | tar -x
-              |
-              v
-   ~/.nanopaas/releases/<app>/<sha>/
-              |
-              +-- no Dockerfile?  stop, report, keep the release
-              |
-              v
-      docker build --tag nanopaas/<app>:<sha12>
-                   --label nanopaas.app=<app>
-                   --label org.opencontainers.image.revision=<sha>
-              |
-         build log streams back over the same remote: channel
-              |
-              v
-      image nanopaas/<app>:<sha12>
-              |
-              v
-   start container on a free loopback port
-              |
-      poll /healthz  ------ fails ------> kill it, print its logs,
-              |                            old version still serving
-            passes
-              |
-   Caddy admin API: <app>.localhost -> new port   (atomic, no reload)
-              |
-   stop the old container, keep it recorded for `nanopaas rollback`
+ git push paas main
+        │
+        ▼
+ ┌──────────────────────┐
+ │ bare repo + hook     │  git archive <sha> → releases/<app>/<sha>/
+ └──────────┬───────────┘
+            │ POST /buildWithParameters?COMMIT_SHA=…   (push returns here)
+            ▼
+ ┌──────────────────────────────────────────────────────────┐
+ │ Jenkins  (config, jobs and plugins all from ci/)         │
+ │   checkout AT THAT SHA                                    │
+ │   docker build --pull  → nanopaas/<app>:<sha12>           │
+ │   trivy  HIGH/CRITICAL → fails the build, nothing ships   │
+ │   docker tag + push    → localhost:5000/<app>:<sha12>     │
+ └──────────┬───────────────────────────────────────────────┘
+            ▼
+ ┌──────────────────────────────────────────────────────────┐
+ │ nanopaas deploy                                           │
+ │   start container on a free loopback port                 │
+ │   poll /healthz ── fails ──► kill it, print its logs,     │
+ │        │                     old version still serving    │
+ │      passes                                               │
+ │   Caddy admin API: <app>.localhost → new port  (atomic)   │
+ │   stop old container, keep it recorded for rollback       │
+ └──────────────────────────────────────────────────────────┘
 ```
 
-## Deploying
+## It works
 
-```bash
-# start the proxy once
-cd runtime && docker compose up -d && cd ..
+<!-- Replace with your recording. Two deploys and a rollback, ~30 seconds. -->
+![A deploy and a rollback with no dropped requests](docs/demo.gif)
 
-# after a push has produced a release
-python3 -m nanopaas deploy hello        # newest release
-python3 -m nanopaas status hello        # what is live, what rollback targets
-python3 -m nanopaas rollback hello      # previous release, health-checked too
-
-curl -H "Host: hello.localhost" http://localhost/
-```
-
-Everything lives under one root so it can be inspected or deleted in one place:
+Polling the app twice a second across a deploy, then a rollback:
 
 ```
-~/.nanopaas/
-├── repos/<app>.git          the bare repo you push to
-├── releases/<app>/<sha>/    extracted source for one commit
-└── state/<app>.json         which release is live (step 4)
+{"message":"hello from nanopaas","release":"15618cea6bca"}
+{"message":"hello from nanopaas","release":"15618cea6bca"}
+{"message":"deployed by jenkins","release":"55ae0b60e0fc"}   ← deploy
+{"message":"deployed by jenkins","release":"55ae0b60e0fc"}
+{"message":"hello from nanopaas","release":"15618cea6bca"}   ← rollback
 ```
+
+No error line, no gap, in either direction.
+
+And the failure path, which matters more:
+
+```
+-----> starting nanopaas/hello:33c54dcad6a6
+       started nanopaas-hello-33c54dcad6a6 on 127.0.0.1:36089
+ !!    http://127.0.0.1:36089/healthz never became healthy within 60s (last: HTTP 500)
+ !!    new version failed its health check; nothing changed
+```
+
+A version that cannot boot causes a failed deploy, not an outage.
 
 ## Try it
 
-Requires Python 3.9+ and git. Linux or WSL2.
+Requires Linux or WSL2, Docker, and Python 3.9+.
 
 ```bash
-git clone https://github.com/Autokade/nanopaas && cd nanopaas
+git clone https://github.com/Autokade/NanoPaaS && cd NanoPaaS
 
-# create an app: makes the bare repo and installs the hook
+# the proxy
+cd runtime && docker compose up -d && cd ..
+
+# create an app: makes a bare repo and installs the post-receive hook
 python3 -m nanopaas init hello
 
-# in the app you want to deploy
-cd examples/hello-app
+# an app to deploy — anything with a Dockerfile and a /healthz
+cp -r examples/hello-app ~/hello-app && cd ~/hello-app
 git init && git add -A && git commit -m "first version"
 git remote add paas ~/.nanopaas/repos/hello.git
 git push paas main
+
+cd - && python3 -m nanopaas deploy hello
+curl -H "Host: hello.localhost" http://localhost/
 ```
 
-You should see the hook's output come back over the wire:
-
-```
-remote: -----> hello: received b9631da400e0
-remote: -----> release prepared (3 files)
-remote:        /home/you/.nanopaas/releases/hello/b9631da4...
-```
-
-Other commands:
+Commands:
 
 ```bash
-python3 -m nanopaas releases hello       # list extracted releases
-python3 -m nanopaas build hello          # rebuild the newest release
-python3 -m nanopaas build hello --sha b9631da  # rebuild a specific one
-python3 -m nanopaas init hello --force   # reinstall the hook after an upgrade
+python3 -m nanopaas init <app> [--branch main] [--ci-url ... --ci-job ...]
+python3 -m nanopaas build <app> [--sha abc123]    # rebuild without a new commit
+python3 -m nanopaas deploy <app> [--sha abc123]
+python3 -m nanopaas rollback <app>
+python3 -m nanopaas status <app>
+python3 -m nanopaas releases <app>
 ```
 
-Inspect what was built:
+CI is optional and lives in `ci/` — see [ci/README.md](ci/README.md). Without
+it, the hook builds in-process; with it, the hook hands the commit to Jenkins
+and returns immediately.
 
-```bash
-docker images nanopaas/hello
-docker inspect nanopaas/hello:<sha12> --format '{{json .Config.Labels}}'
-```
+Full setup, including WSL specifics: [docs/SETUP.md](docs/SETUP.md).
 
 ## Tests
 
 ```bash
-python3 -m pytest tests/ -q
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/ -q        # 27 tests
 ```
 
-No Docker or daemon needed — the tests build throwaway git repos in a temp
-directory.
+No Docker daemon required. Git operations run against throwaway repos in
+temp directories, and the Docker paths are exercised against a stub `docker`
+binary placed on `PATH`, so the exact command line — flags, labels and all —
+is asserted rather than assumed.
 
-## Design notes
+## Decisions worth defending
 
-**`git archive`, not `git checkout -f --work-tree=`.** A checkout writes an
-index file, and inside a hook that index lands in the bare repo. `git archive`
-streams a tar of the tree, touches no index, and produces a release directory
-with no `.git` inside it — which is what `docker build` wants.
+**`git archive`, not `git checkout -f --work-tree=`.** Every tutorial uses the
+checkout. A checkout writes an index, and inside a hook that index lands in
+the *bare* repo. `git archive` streams a tar, touches no index, and yields a
+release directory with no `.git` in it — which is what `docker build` wants.
 
-**Git's hook environment is scrubbed before shelling out.** During a hook Git
-exports `GIT_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_QUARANTINE_PATH` and others. A
-child `git` process inherits them and can read a different repo than the one
-you asked for. `--git-dir` is passed explicitly and the inherited variables are
-dropped.
-
-**The tar is extracted with the `data` filter.** It refuses absolute paths,
-`../` escapes, symlinks pointing outside the destination, devices and setuid
-bits. A pushed repo is untrusted input.
+**Git's hook environment is scrubbed before shelling out.** Hooks inherit
+`GIT_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_QUARANTINE_PATH`. A child `git`
+process reads them and can silently operate on a different repository.
 
 **`post-receive`, not `pre-receive`.** By the time post-receive runs the refs
-are already updated, so a non-zero exit reports the failure but does not undo
-the push. That is the behaviour we want: a failed deploy should leave the commit
-in the repo so it can be retried. Rejecting a push outright would need
-pre-receive.
+are already updated, so a non-zero exit reports failure without undoing the
+push. That is wanted: a failed build should leave the commit in place to be
+retried with `nanopaas build`.
 
 **Images are tagged by commit, never `latest`.** Every deploy stays
-addressable, so a rollback is "run the previous tag" rather than a rebuild
-from source that might not reproduce.
+addressable, so rollback means "run the previous tag" rather than a rebuild
+that might not reproduce.
 
-**Images carry labels, not just tags.** `nanopaas.app` and
-`org.opencontainers.image.revision` let step 4 find a running container by
-app, and let anyone with `docker inspect` see which commit an image came
-from without consulting nanopaas at all.
+**Scan, then re-tag — never rebuild before publishing.** The bytes Trivy
+inspected are the bytes that reach the registry.
 
-**The build timeout is enforced by the waiting thread, not the reading
-loop.** A build that hangs silently emits no output, so a deadline checked
-between output lines would never fire.
+**`--pull` on every build.** Scanning a cached base image grades a snapshot
+that may be months old, and reports it as clean.
 
-**Shelling out to the `docker` CLI, not `docker-py`.** The commands in the
-source are the ones you would type, so a failing build can be copied out of
-the log and reproduced by hand.
-
-**Traffic moves only after /healthz answers.** The new container starts on
-its own port while the old one keeps serving. A version that cannot boot
-causes a failed deploy, not an outage.
+**Traffic moves only after `/healthz` answers 200.** The new container starts
+on its own port while the old one keeps serving.
 
 **The proxy config is rebuilt whole, not patched.** nanopaas renders Caddy's
 entire route set from its own state and POSTs it. Rebuilding is idempotent;
 patching drifts.
 
-**Exactly one generation of history is kept.** Rolling back twice returns you
-to where you started rather than walking further back through images that
-may no longer exist.
+**Exactly one generation of rollback history.** Rolling back twice returns you
+to where you started, rather than walking back through images that may no
+longer exist.
 
-**Rollback health-checks too.** The previous release is not assumed good just
-because it once was - its image may depend on something that has since
-changed.
+**Rollback is health-checked too.** The previous release is not assumed good
+because it once was.
 
-**Releases are keyed by full commit SHA.** Re-pushing the same commit replaces
-that directory rather than merging into it, so a retry after a failure starts
-clean.
+**Jenkins mounts the host Docker socket.** A container holding
+`/var/run/docker.sock` can start a privileged container and take over the
+host. This is the standard Docker-outside-of-Docker trade-off, taken
+knowingly for a local single-user controller. A shared controller should use
+ephemeral agents or a rootless builder such as Kaniko or BuildKit.
 
-## Known limitations
+## Limitations
 
-- Releases and images are never garbage-collected; step 4 will keep the last N.
-- The build runs inside the hook, so a slow build holds the push open until
-  it finishes. Step 3 moves the build to Jenkins, which fixes this.
-- One branch per app, set at `init` time.
-- No concurrency guard yet: two pushes at once would race on the same release
-  directory.
+Real ones, not modesty:
+
+- **No garbage collection.** Release directories and images accumulate until
+  the disk fills. Should keep the last N and prune by age.
+- **No concurrency guard.** Two pushes at once race on the same release
+  directory and on the proxy config. A per-app lock file would fix it.
+- **No handshake between CI and deploy.** Jenkins publishes; deploying is a
+  separate manual command. Automating it means mounting nanopaas' state into
+  Jenkins read-write, which weakens the read-only guarantee the CI setup
+  currently has. Unresolved on purpose.
+- **Single host.** No scheduling, no multiple replicas, no node failure. That
+  is where Kubernetes legitimately starts.
+- **Nothing enforces `.trivyignore` expiry dates.** The entries carry review
+  dates; no job checks them. A weekly rebuild that fails on an expired
+  exception would close this.
+- **`network_mode: host` for Caddy** works on Linux and WSL2. Docker Desktop
+  for Mac behaves differently and would need bridge networking plus
+  `host.docker.internal`.
+- **Secrets are plain files.** The Jenkins API token lives in
+  `~/.nanopaas/apps/<app>.json` at mode 0600. Adequate for one laptop, not
+  for anything shared.
+
+## Repository layout
+
+```
+nanopaas/          the platform: hook, release, build, deploy, proxy, state
+tests/             27 tests; no Docker needed
+examples/hello-app a payload app with a Dockerfile, /healthz and a Jenkinsfile
+ci/                Jenkins and a local registry, defined as code
+runtime/           the Caddy proxy
+docs/SETUP.md      first-run setup, including WSL specifics
+```
+
+Application pipelines live in the application's own repo, not here. The
+platform's contract is a `Dockerfile` and a `/healthz` endpoint; how an app
+is built and tested is the app's business.
